@@ -641,6 +641,64 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function escapeRawControlsInJsonStrings(text) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const code = ch.charCodeAt(0);
+    if (!inString) {
+      out += ch;
+      if (ch === '"') inString = true;
+      continue;
+    }
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      inString = false;
+      continue;
+    }
+    if (code < 32) {
+      if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else out += `\\u${code.toString(16).padStart(4, "0")}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseJsonSafe(text) {
+  const raw = String(text || "").replace(/^\uFEFF/, "");
+  try {
+    return JSON.parse(raw);
+  } catch (firstError) {
+    const start = raw.indexOf("{");
+    const sliced = start >= 0 ? raw.slice(start) : raw;
+    try {
+      return JSON.parse(sliced);
+    } catch (_secondError) {
+      try {
+        return JSON.parse(escapeRawControlsInJsonStrings(sliced));
+      } catch (_thirdError) {
+        throw firstError;
+      }
+    }
+  }
+}
+
 async function fetchJson(url, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -651,11 +709,9 @@ async function fetchJson(url, timeoutMs = 15000) {
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const contentType = response.headers.get("content-type") || "";
-    if (contentType.includes("application/json")) return await response.json();
     const text = await response.text();
     try {
-      return JSON.parse(text);
+      return parseJsonSafe(text);
     } catch (_error) {
       return { contents: text, data: { content: text } };
     }
@@ -674,8 +730,10 @@ async function fetchJsonWithRetry(url, retries = 1, timeoutMs = 12000) {
       return await fetchJson(url, timeoutMs);
     } catch (error) {
       lastError = error;
-      if (!/HTTP 429/i.test(String(error?.message || error)) || attempt === retries) break;
-      await sleep(2000 * (attempt + 1));
+      const message = String(error?.message || error);
+      const retryable = /HTTP 429|HTTP 5\d\d|request timed out/i.test(message);
+      if (!retryable || attempt === retries) break;
+      await sleep(1500 * (attempt + 1));
     }
   }
   throw lastError || new Error("request failed");
@@ -703,6 +761,10 @@ async function fetchText(url, headers = {}, timeoutMs = 15000) {
 async function fetchMarketPrices() {
   const attempts = [
     {
+      url: `https://proxy.cors.dev/raw?url=${encodeURIComponent(MARKET_PRICE_URL)}`,
+      headers: { Accept: "text/html,text/plain,*/*" },
+    },
+    {
       url: `https://r.jina.ai/${MARKET_PRICE_URL}`,
       headers: { "X-Return-Format": "html", Accept: "text/html,text/plain,*/*" },
     },
@@ -726,27 +788,41 @@ async function fetchMarketPrices() {
 
 function parseApplePayload(payload) {
   if (typeof payload === "string") {
-    const start = payload.indexOf("{");
-    return JSON.parse(start >= 0 ? payload.slice(start) : payload);
+    return parseJsonSafe(payload);
   }
   const content = payload?.data?.content;
   if (typeof content === "string" && content.trim()) {
-    const trimmed = content.trim();
-    const start = trimmed.indexOf("{");
-    return JSON.parse(start >= 0 ? trimmed.slice(start) : trimmed);
+    return parseJsonSafe(content);
   }
   if (typeof payload?.contents === "string" && payload.contents.trim()) {
-    const trimmed = payload.contents.trim();
-    const start = trimmed.indexOf("{");
-    return JSON.parse(start >= 0 ? trimmed.slice(start) : trimmed);
+    return parseJsonSafe(payload.contents);
   }
   if (payload?.body) return payload;
   throw new Error("Unexpected proxy response");
 }
 
+function appleProxyUrls(appleUrl) {
+  const encoded = encodeURIComponent(appleUrl);
+  return [
+    `https://proxy.cors.dev/raw?url=${encoded}`,
+    `https://api.allorigins.win/raw?url=${encoded}`,
+    `https://r.jina.ai/${appleUrl}`,
+  ];
+}
+
 async function fetchAppleJson(appleUrl) {
-  const payload = await fetchJsonWithRetry(`https://r.jina.ai/${appleUrl}`, 1, 12000);
-  return parseApplePayload(payload);
+  let lastError = null;
+  for (const url of appleProxyUrls(appleUrl)) {
+    try {
+      const payload = await fetchJsonWithRetry(url, 1, 15000);
+      const parsed = parseApplePayload(payload);
+      if (parsed?.body) return parsed;
+      throw new Error("Unexpected proxy response");
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("Apple check failed");
 }
 
 function pickupStatus(raw) {
